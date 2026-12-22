@@ -497,17 +497,20 @@ A build-mode expense can carry receipt files (phone photos or PDF invoices),
 stored as **base64 in a separate Firestore collection, `house-receipts`** — one
 doc per receipt. This deliberately avoids Firebase Storage, which now needs the
 Blaze plan (a payment method) just to create a bucket; `house-receipts` reuses
-the Firestore the app already has. (A later swap to Cloudinary would touch only
-`uploadReceipt` / `fetchReceipt` / `deleteReceipt` and the ref shape.)
+the Firestore the app already has. (A later swap to Cloudinary touches
+`uploadReceipt` / `fetchReceipt` / `deleteReceipt`, `openPdf`, and the ref,
+which needs a marker for which store it came from. Deleting there needs a signed
+request, which a static page cannot make safely.)
 
 - **Ref vs bytes.** The expense doc's `attachments` array holds only a
   lightweight ref `{id,name,type,size}`; the base64 `data` lives in the
   `house-receipts/<id>` doc. So the expense doc stays small and — crucially —
   the 60s poll never carries image bytes.
 - **Fetched on demand.** `ReceiptThumb` (`JS-RECEIPT-THUMB`) pulls a receipt's
-  bytes only when a row is expanded or the edit form is open, and caches them in
-  a session `Map`. `read-cost.test.js` asserts `house-receipts` is never touched
-  by the poll.
+  bytes when it mounts, so `EntryRow` mounts it only while expanded — the detail
+  block itself is always in the DOM. PDFs wait for the tap. A bounded session
+  `Map` of promises caches them. `read-cost.test.js` asserts nothing is read
+  while rows are collapsed.
 - **Public read, family write** — same stance as the ledger. Images are
   downscaled in-browser (`downscaleImage`, `<canvas>`, ≤1200px / JPEG 0.72) so
   the base64 fits Firestore's ~1 MB/doc limit; a file that still won't fit is

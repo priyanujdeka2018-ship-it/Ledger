@@ -15,9 +15,8 @@
  *   node tests/attachments.test.js
  */
 
-const { open, ok, head, finish, docName, writesTo, fields } = require('./harness');
+const { open, ok, head, finish, s, docName, writesTo, fields } = require('./harness');
 
-const s = v => ({ stringValue: v });
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 const PNG_DATAURL = 'data:image/png;base64,' + PNG.toString('base64');
 

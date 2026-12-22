@@ -49,6 +49,9 @@ const EXPENSES = Array.from({ length: 88 }, (_, i) => ({
     paymentMode: s('NEFT'), invoiceRef: s(''), notes: s(''), status: s('Paid'),
     loggedBy: s('J'), updatedAt: s('2026-01-01T00:00:00.000Z') } }));
 
+// One entry carries a receipt, so a read before its row is expanded shows up.
+EXPENSES[0].fields.attachments = { arrayValue: { values: [{ mapValue: { fields: { id: s('rcpt-1'), name: s('a.png'), type: s('image') } } }] } };
+
 const TENANTS = [{ name: docName('house-tenants', 'ten-1'), fields: {
   name: s('Anil Bora'), phone: s(''), email: s(''), idRef: s(''), emergencyContact: s(''),
   notes: s(''), updatedAt: s(''), updatedBy: s('J') } }];
@@ -133,7 +136,7 @@ async function measure(mode) {
 
   head('3. the privacy boundary');
   ok('no token ever on an expense read', [b.tokenOnExpenseRead, l.tokenOnExpenseRead], [0, 0]);
-  ok('receipts never fetched by the poll', [b['house-receipts'], l['house-receipts']], [0, 0]);
+  ok('receipts not read while rows are collapsed', [b['house-receipts'], l['house-receipts']], [0, 0]);
 
   head('4. projected cost');
   // 24h: 1440 minutes. A reconcile every 10 min = 144 of them at 88 reads;

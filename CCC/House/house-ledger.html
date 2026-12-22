@@ -726,10 +726,10 @@ const toFSAttachments = list => ({
 const fromFSAttachments = f => (f?.attachments?.arrayValue?.values || []).map(v => {
   const m = v.mapValue?.fields || {};
   return {
-    id: m.id?.stringValue || '',
-    name: m.name?.stringValue || '',
-    type: m.type?.stringValue || '',
-    size: +(m.size?.integerValue || 0)
+    id: str(m, 'id'),
+    name: str(m, 'name'),
+    type: str(m, 'type'),
+    size: num(m, 'size')
   };
 });
 const toFS = e => ({
@@ -834,9 +834,7 @@ async function fetchAll(url, map = fromFS) {
 // when a row is expanded), NEVER in the 60s poll. The expense doc carries just
 // a tiny ref {id,name,type,size}; the bytes live here. This avoids Firebase
 // Storage (and its billing requirement) entirely, reusing the Firestore the
-// app already has. Public read like the ledger; family write. A later backend
-// swap (e.g. Cloudinary) would touch only uploadReceipt / fetchReceipt /
-// deleteReceipt and the attachment ref — nothing else.
+// app already has. Public read like the ledger; family write.
 const FS_RCPT = `${FS_ROOT}/house-receipts`;
 const MAX_ATTACH = 6,
   MAX_ATTACH_BYTES = 10 * 1024 * 1024;
@@ -852,8 +850,10 @@ function downscaleImage(file) {
       resolve(file);
       return;
     }
-    const img = new Image();
+    const img = new Image(),
+      src = URL.createObjectURL(file);
     img.onload = () => {
+      URL.revokeObjectURL(src);
       const scale = Math.min(1, 1200 / Math.max(img.width, img.height));
       if (scale >= 1 && file.size < 200 * 1024) {
         resolve(file);
@@ -865,8 +865,11 @@ function downscaleImage(file) {
       c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
       c.toBlob(b => resolve(b || file), 'image/jpeg', 0.72);
     };
-    img.onerror = () => resolve(file);
-    img.src = URL.createObjectURL(file);
+    img.onerror = () => {
+      URL.revokeObjectURL(src);
+      resolve(file);
+    };
+    img.src = src;
   });
 }
 const blobToDataUrl = blob => new Promise((res, rej) => {
@@ -924,6 +927,7 @@ async function uploadReceipt(expId, file, who) {
       updatedBy: who
     }))
   });
+  cacheReceipt(id, Promise.resolve(data)); // already in hand — don't read it back
   return {
     id,
     name,
@@ -931,21 +935,33 @@ async function uploadReceipt(expId, file, who) {
     size
   };
 }
-// Public GET (no token) — receipts are read-open like the ledger, and pulled
-// only when a row is expanded. The caller caches the result.
-async function fetchReceipt(id) {
-  const r = await fetch(`${FS_RCPT}/${id}?key=${AKEY}`);
-  if (!r.ok) throw new Error(r.statusText);
-  const f = (await r.json()).fields || {};
-  return {
-    data: f.data?.stringValue || '',
-    name: f.name?.stringValue || '',
-    type: f.type?.stringValue || ''
-  };
+// Session cache of id -> Promise<data URL>. Holding the promise rather than the
+// result means concurrent viewers share one read, and a row collapsed mid-load
+// keeps what it already paid for. Bounded: each entry can be ~900 KB.
+const receiptCache = new Map(),
+  RCPT_CACHE_MAX = 20;
+function cacheReceipt(id, promise) {
+  receiptCache.set(id, promise);
+  if (receiptCache.size > RCPT_CACHE_MAX) receiptCache.delete(receiptCache.keys().next().value);
+  return promise;
 }
-const deleteReceipt = id => authedFetch(`${FS_RCPT}/${id}?key=${AKEY}`, {
-  method: 'DELETE'
-});
+// Public GET (no token) — receipts are read-open like the ledger.
+function fetchReceipt(id) {
+  return receiptCache.get(id) || cacheReceipt(id, fetch(`${FS_RCPT}/${id}?key=${AKEY}`).then(async r => {
+    if (!r.ok) throw new Error(r.statusText);
+    return str((await r.json()).fields || {}, 'data');
+  }).catch(e => {
+    receiptCache.delete(id);
+    throw e;
+  }));
+}
+// Best-effort everywhere it is called: an orphaned receipt is harmless.
+const deleteReceipt = id => {
+  receiptCache.delete(id);
+  return authedFetch(`${FS_RCPT}/${id}?key=${AKEY}`, {
+    method: 'DELETE'
+  }).catch(() => {});
+};
 // Patch only the attachments field (and updatedAt) — receipts land after the
 // entry itself is saved, so it always has an id to hang them under.
 async function patchAttachments(id, attachments) {
@@ -963,6 +979,28 @@ async function patchAttachments(id, attachments) {
       }
     })
   });
+}
+// Store the picked files, then point the (already saved) entry at them.
+// Returns the last error instead of throwing: a receipt that fails to store
+// must never lose the entry.
+async function attachReceipts(expId, kept, files, who) {
+  const refs = [];
+  let err = null;
+  for (const file of files) {
+    try {
+      refs.push(await uploadReceipt(expId, file, who));
+    } catch (e) {
+      err = e;
+    }
+  }
+  if (refs.length) {
+    try {
+      await patchAttachments(expId, [...kept, ...refs]);
+    } catch (e) {
+      err = e;
+    }
+  }
+  return err;
 }
 
 // ─── JS-LEASE-DATA ───
@@ -2558,86 +2596,101 @@ function SubtotalBar({
 }
 
 // ─── JS-RECEIPT-THUMB ───
-// Receipts are fetched only when shown (a row is expanded, or the edit form is
-// open) and cached across the session, so re-viewing costs nothing and the
-// bytes never touch the poll. Used by both EntryRow and EntryForm.
-const receiptCache = new Map();
-// Open a base64 data URL reliably (some browsers block navigating to data: in
-// window.open) by turning it into a short-lived blob URL first.
-function openReceipt(dataUrl) {
+// An image is fetched when its thumb mounts, so callers must mount it only when
+// it is actually on screen; a PDF shows just an icon, so it waits for the tap.
+// Open the tab inside the tap itself — Safari blocks a window.open that comes
+// after an await — and point it at a blob URL, since data: navigation is blocked.
+async function openPdf(id) {
+  const tab = window.open('', '_blank');
   try {
-    const [meta, b64] = dataUrl.split(',');
-    const mime = (meta.match(/data:([^;]+)/) || [])[1] || 'application/octet-stream';
-    const bin = atob(b64),
-      arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    const url = URL.createObjectURL(new Blob([arr], {
-      type: mime
+    const bytes = Uint8Array.from(atob((await fetchReceipt(id)).split(',')[1]), c => c.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], {
+      type: 'application/pdf'
     }));
-    window.open(url, '_blank');
+    if (tab) tab.location = url;
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   } catch (e) {
-    window.open(dataUrl, '_blank');
+    if (tab) tab.close();
+    throw e;
   }
 }
 function ReceiptThumb({
   att,
-  onView,
   onRemove
 }) {
-  const [data, setData] = useState(() => receiptCache.get(att.id) || null);
+  const isPdf = att.type === 'pdf';
+  const [data, setData] = useState(null);
   const [err, setErr] = useState(false);
+  const [open, setOpen] = useState(false);
   useEffect(() => {
-    if (data || !att.id) return;
+    if (isPdf) return;
     let live = true;
-    fetchReceipt(att.id).then(r => {
-      if (live) {
-        receiptCache.set(att.id, r.data);
-        setData(r.data);
-      }
-    }).catch(() => {
+    fetchReceipt(att.id).then(d => {
+      if (live) setData(d);
+    }, () => {
       if (live) setErr(true);
     });
     return () => {
       live = false;
     };
-  }, [att.id]); // eslint-disable-line
-  const wrap = inner => /*#__PURE__*/React.createElement("div", {
+  }, [att.id, isPdf]);
+  return /*#__PURE__*/React.createElement("div", {
     className: "att-item"
-  }, inner, onRemove && /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    className: "att-x",
-    "aria-label": "Remove receipt",
-    onClick: e => {
-      e.stopPropagation();
-      onRemove(att);
-    }
-  }, "\u2715"));
-  if (att.type === 'pdf') return wrap(/*#__PURE__*/React.createElement("button", {
+  }, err ? /*#__PURE__*/React.createElement("span", {
+    className: "att-pdf"
+  }, "\u26A0", /*#__PURE__*/React.createElement("span", null, "failed")) : isPdf ? /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "att-pdf",
     title: att.name,
-    onClick: e => {
-      e.stopPropagation();
-      if (data) openReceipt(data);
-    }
-  }, "\uD83D\uDCC4", /*#__PURE__*/React.createElement("span", null, att.name || 'PDF')));
-  if (err) return wrap(/*#__PURE__*/React.createElement("span", {
-    className: "att-pdf"
-  }, "\u26A0", /*#__PURE__*/React.createElement("span", null, "failed")));
-  if (!data) return wrap(/*#__PURE__*/React.createElement("span", {
-    className: "att-skel",
-    "aria-label": "loading receipt"
-  }));
-  return wrap(/*#__PURE__*/React.createElement("img", {
+    onClick: () => openPdf(att.id).catch(() => setErr(true))
+  }, "\uD83D\uDCC4", /*#__PURE__*/React.createElement("span", null, att.name || 'PDF')) : data ? /*#__PURE__*/React.createElement("img", {
     className: "att-thumb",
     src: data,
     alt: att.name || 'receipt',
-    onClick: e => {
-      e.stopPropagation();
-      onView && onView(data);
-    }
-  }));
+    onClick: () => setOpen(true)
+  }) : /*#__PURE__*/React.createElement("span", {
+    className: "att-skel",
+    "aria-label": "loading receipt"
+  }), onRemove && /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "att-x",
+    "aria-label": "Remove receipt",
+    onClick: () => onRemove(att)
+  }, "\u2715"), open && ReactDOM.createPortal(/*#__PURE__*/React.createElement("div", {
+    className: "lightbox",
+    onClick: () => setOpen(false)
+  }, /*#__PURE__*/React.createElement("img", {
+    src: data,
+    alt: att.name || 'receipt'
+  })), document.body));
+}
+// A picked file that is not stored yet. Owns its object URL so typing in the
+// form doesn't mint (and leak) a new one per render.
+function PendingThumb({
+  file,
+  onRemove
+}) {
+  const [src, setSrc] = useState('');
+  useEffect(() => {
+    if (attType(file) === 'pdf') return;
+    const u = URL.createObjectURL(file);
+    setSrc(u);
+    return () => URL.revokeObjectURL(u);
+  }, [file]);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "att-item"
+  }, attType(file) === 'pdf' ? /*#__PURE__*/React.createElement("span", {
+    className: "att-pdf"
+  }, "\uD83D\uDCC4", /*#__PURE__*/React.createElement("span", null, file.name)) : /*#__PURE__*/React.createElement("img", {
+    className: "att-thumb",
+    src: src || undefined,
+    alt: file.name
+  }), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "att-x",
+    "aria-label": "Remove receipt",
+    onClick: () => onRemove(file)
+  }, "\u2715"));
 }
 
 // ─── JS-ENTRY-ROW ───
@@ -2665,7 +2718,6 @@ function EntryRow({
     revealedRef.current = v;
     setRevealed(v);
   };
-  const [lightbox, setLightbox] = useState(null); // U30: open receipt image URL
   const atts = entry.attachments || [];
   const pc = PHASE_CLR[entry.phase] || {
     bg: '#f5f5f4',
@@ -2884,19 +2936,12 @@ function EntryRow({
     className: "lbl"
   }, "Notes"), /*#__PURE__*/React.createElement("div", {
     className: "val"
-  }, entry.notes))), atts.length > 0 && /*#__PURE__*/React.createElement("div", {
+  }, entry.notes))), isExpanded && atts.length > 0 && /*#__PURE__*/React.createElement("div", {
     className: "att-strip"
-  }, atts.map((a, i) => /*#__PURE__*/React.createElement(ReceiptThumb, {
-    key: a.id || i,
-    att: a,
-    onView: setLightbox
-  })))), lightbox && /*#__PURE__*/React.createElement("div", {
-    className: "lightbox",
-    onClick: () => setLightbox(null)
-  }, /*#__PURE__*/React.createElement("img", {
-    src: lightbox,
-    alt: "receipt"
-  })));
+  }, atts.map(a => /*#__PURE__*/React.createElement(ReceiptThumb, {
+    key: a.id,
+    att: a
+  })))));
 }
 
 // ─── JS-ENTRIES-TAB ───
@@ -4486,19 +4531,17 @@ function EntryForm({
   // hides a value that exists.
   const [more, setMore] = useState(() => !!(entry && (entry.invoiceRef || entry.notes || entry.attachments?.length || entry.status && entry.status !== 'Paid')));
   const sheetRef = useRef(null);
-  // U30 receipts. Existing attachments (kept, minus removed), files picked but
-  // not yet uploaded, the house-receipts ids to delete on save, and a lightbox.
+  // U30 receipts: existing attachments still kept, and files picked but not yet
+  // stored. The save works out what was removed by comparing with the original.
   const [attachments, setAttachments] = useState(() => entry?.attachments || []);
   const [pendingFiles, setPendingFiles] = useState([]);
-  const [removedIds, setRemovedIds] = useState([]);
   const [attErr, setAttErr] = useState('');
-  const [formLightbox, setFormLightbox] = useState(null);
   const attCount = attachments.length + pendingFiles.length;
   const addFiles = list => {
-    const files = [...list];
+    const next = [...pendingFiles];
     setAttErr('');
-    for (const file of files) {
-      if (attachments.length + pendingFiles.length >= MAX_ATTACH) {
+    for (const file of list) {
+      if (attachments.length + next.length >= MAX_ATTACH) {
         setAttErr(`Up to ${MAX_ATTACH} receipts.`);
         break;
       }
@@ -4506,13 +4549,11 @@ function EntryForm({
         setAttErr(`"${file.name}" is over 10 MB.`);
         continue;
       }
-      setPendingFiles(p => [...p, file]);
+      next.push(file);
     }
+    setPendingFiles(next);
   };
-  const removeExisting = a => {
-    setAttachments(l => l.filter(x => x !== a));
-    if (a.id) setRemovedIds(p => [...p, a.id]);
-  };
+  const removeExisting = a => setAttachments(l => l.filter(x => x !== a));
   const removePending = f => setPendingFiles(p => p.filter(x => x !== f));
   const up = (k, v) => {
     setTouched(t => t[k] ? t : {
@@ -4631,7 +4672,7 @@ function EntryForm({
         return;
       }
     }
-    onSave(built, pendingFiles, removedIds);
+    onSave(built, pendingFiles);
   };
   return /*#__PURE__*/React.createElement("div", {
     className: "modal-overlay",
@@ -4809,38 +4850,21 @@ function EntryForm({
       addFiles(e.target.files);
       e.target.value = '';
     }
-  })), (attachments.length > 0 || pendingFiles.length > 0) && /*#__PURE__*/React.createElement("div", {
+  })), attCount > 0 && /*#__PURE__*/React.createElement("div", {
     className: "att-strip"
-  }, attachments.map((a, i) => /*#__PURE__*/React.createElement(ReceiptThumb, {
-    key: a.id || 'a' + i,
+  }, attachments.map(a => /*#__PURE__*/React.createElement(ReceiptThumb, {
+    key: a.id,
     att: a,
-    onView: setFormLightbox,
     onRemove: removeExisting
-  })), pendingFiles.map((file, i) => /*#__PURE__*/React.createElement("div", {
+  })), pendingFiles.map((file, i) => /*#__PURE__*/React.createElement(PendingThumb, {
     key: 'p' + i,
-    className: "att-item"
-  }, attType(file) === 'pdf' ? /*#__PURE__*/React.createElement("span", {
-    className: "att-pdf"
-  }, "\uD83D\uDCC4", /*#__PURE__*/React.createElement("span", null, file.name)) : /*#__PURE__*/React.createElement("img", {
-    className: "att-thumb",
-    src: URL.createObjectURL(file),
-    alt: file.name
-  }), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    className: "att-x",
-    "aria-label": "Remove receipt",
-    onClick: () => removePending(file)
-  }, "\u2715")))), attErr && /*#__PURE__*/React.createElement("div", {
+    file: file,
+    onRemove: removePending
+  }))), attErr && /*#__PURE__*/React.createElement("div", {
     className: "field-err"
   }, attErr), /*#__PURE__*/React.createElement("div", {
     className: "att-note"
-  }, "Photos are shrunk before saving. ", attCount > 0 ? `${attCount} attached.` : 'Up to 6, images or PDF.'))), formLightbox && /*#__PURE__*/React.createElement("div", {
-    className: "lightbox",
-    onClick: () => setFormLightbox(null)
-  }, /*#__PURE__*/React.createElement("img", {
-    src: formLightbox,
-    alt: "receipt"
-  })), /*#__PURE__*/React.createElement("div", {
+  }, "Photos are shrunk before saving. ", attCount > 0 ? `${attCount} attached.` : `Up to ${MAX_ATTACH}, images or PDF.`))), /*#__PURE__*/React.createElement("div", {
     className: "form-actions sticky"
   }, /*#__PURE__*/React.createElement("button", {
     className: "btn-primary",
@@ -4864,7 +4888,7 @@ function EntryForm({
     onClick: () => {
       const b = dupWarn.built;
       setDupWarn(null);
-      onSave(b, pendingFiles, removedIds);
+      onSave(b, pendingFiles);
     }
   }, "Save anyway"), /*#__PURE__*/React.createElement("button", {
     className: "btn-secondary",
@@ -7083,7 +7107,7 @@ function App() {
     dist: 0
   });
   useEffect(() => {
-    const modalOpen = () => !!document.querySelector('.modal-overlay,.confirm-overlay,.theme-overlay');
+    const modalOpen = () => !!document.querySelector('.modal-overlay,.confirm-overlay,.theme-overlay,.lightbox');
     const onStart = e => {
       const p = pullRef.current;
       p.active = false;
@@ -7200,7 +7224,7 @@ function App() {
     delete n[k];
     return Object.keys(n).length ? n : null;
   }), []);
-  const handleSaveEntry = useCallback(async (entry, pendingFiles = [], removedIds = []) => {
+  const handleSaveEntry = useCallback(async (entry, pendingFiles = []) => {
     try {
       let id;
       if (editEntry?.id) {
@@ -7211,33 +7235,12 @@ function App() {
       }
       setShowForm(false);
       setEditEntry(null);
-      // Receipts are best-effort: the entry is already saved, so a receipt that
-      // fails to store (e.g. too big, or rules not yet updated) never loses it.
-      let attErr = null;
-      if (pendingFiles.length) {
-        const refs = [];
-        for (const file of pendingFiles) {
-          try {
-            refs.push(await uploadReceipt(id, file, auth?.name));
-          } catch (e) {
-            attErr = e;
-          }
-        }
-        if (refs.length) {
-          try {
-            await patchAttachments(id, [...(entry.attachments || []), ...refs]);
-          } catch (e) {
-            attErr = e;
-          }
-        }
-      }
-      // Removed attachments were already dropped from the doc by the save above;
-      // here we just delete their house-receipts docs. Orphans are harmless.
-      for (const rid of removedIds) {
-        try {
-          await deleteReceipt(rid);
-        } catch (e) {/* ignore */}
-      }
+      const attErr = await attachReceipts(id, entry.attachments, pendingFiles, auth?.name);
+      // The save above already dropped removed refs; delete what they pointed at.
+      const kept = new Set(entry.attachments.map(a => a.id));
+      (editEntry?.attachments || []).forEach(a => {
+        if (!kept.has(a.id)) deleteReceipt(a.id);
+      });
       loadData();
       if (attErr) alert('Entry saved, but a receipt could not be stored: ' + attErr.message);
     } catch (err) {
@@ -7248,13 +7251,11 @@ function App() {
     if (!entry) return;
     try {
       await deleteEntry(entry.id);
+      // Only once the entry is really gone — a failed delete keeps its receipts.
+      entry.attachments.forEach(a => deleteReceipt(a.id));
     } catch (err) {
       alert('Delete failed: ' + err.message);
     }
-    // Free any receipts the entry carried — best-effort, never blocks the delete.
-    (entry.attachments || []).forEach(a => {
-      if (a.id) deleteReceipt(a.id).catch(() => {});
-    });
     loadData();
   }, [loadData]);
 
